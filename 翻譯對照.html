@@ -17,8 +17,10 @@
 <style>
 /* 261019：Google 翻譯模擬版。左欄貼原文、右欄即時出譯文，改左欄只重翻改到的那一段。
    切段＝空行；段內再用 Intl.Segmenter 切句，每句前加 [[編號]] 送翻，模型照編號回譯文——
-   ①左欄反白哪幾句，右欄就標哪幾句（片段反白另問 Haiku 對應到哪幾個字）
-   ②逐句核對編號：哪句沒回來就標「可能漏翻」，不會像 Google 那樣超過字數默默只翻一半。 */
+   ①左欄反白哪幾句，右欄就標哪幾句（片段反白另問同一家的小模型對應到哪幾個字）
+   ②逐句核對編號：哪句沒回來就標「可能漏翻」，不會像 Google 那樣超過字數默默只翻一半。
+   261107：模型可選三家——Claude（官方 API）、Gemini（Vertex Express，key 帶在網址上）、GPT（本機 CLIProxyAPI，吃 ChatGPT 訂閱）。
+   三家都從瀏覽器直連：aiplatform.googleapis.com 和 127.0.0.1:8317 都有回 CORS 標頭（261107 實測）。 */
 :root{
   --bg:#f4f5f7; --panel:#fff; --fg:#1f2328; --sub:#6a7079; --line:#d9dce1;
   --accent:#1a73e8; --hl:#fff7d6; --sel:#d2e3fc; --mark:#8ab4f8; --stale:#9aa0a6;
@@ -100,9 +102,19 @@ dialog .note{font-size:12px;color:var(--sub);margin-top:4px}
     <option value="韓文">韓文</option>
   </select>
   <select id="model" title="翻譯用的模型">
-    <option value="claude-opus-5-5">Opus 5.5</option>
-    <option value="claude-sonnet-5-5">Sonnet 5.5</option>
-    <option value="claude-haiku-5-5">Haiku 5.5</option>
+    <optgroup label="Claude">
+      <option value="claude-opus-5-5">Opus 5.5</option>
+      <option value="claude-sonnet-5-5">Sonnet 5.5</option>
+      <option value="claude-haiku-5-5">Haiku 5.5</option>
+    </optgroup>
+    <optgroup label="Gemini（Vertex）">
+      <option value="gemini-4-argon">Gemini 4 Argon</option>
+      <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
+    </optgroup>
+    <optgroup label="GPT（CLI）">
+      <option value="gpt-6.1-sol">GPT-6.1 Sol</option>
+      <option value="gpt-6.1-terra">GPT-6.1 Terra</option>
+    </optgroup>
   </select>
   <span class="grow"></span>
   <span id="status"></span>
@@ -124,14 +136,23 @@ dialog .note{font-size:12px;color:var(--sub);margin-top:4px}
   <h2>設定</h2>
   <label for="key">Claude API key</label>
   <input id="key" type="password" autocomplete="off" placeholder="sk-ant-...">
-  <div class="note">只存在這台瀏覽器（localStorage），直接送到 api.anthropic.com，不經過別的地方。</div>
+  <label for="vkey">Vertex API key（選 Gemini 時用）</label>
+  <input id="vkey" type="password" autocomplete="off" placeholder="AIza...">
+  <div class="note">Vertex AI Express 的 key，跟小手機聊天設定裡 Vertex 那把同一把就能用。</div>
+  <label for="cliUrl">CLIProxyAPI 網址（選 GPT 時用）</label>
+  <input id="cliUrl" autocomplete="off" placeholder="http://127.0.0.1:8317">
+  <label for="cliKey">CLIProxyAPI key</label>
+  <input id="cliKey" type="password" autocomplete="off" placeholder="沒設 api-keys 就留空">
+  <div class="note">GPT 吃 ChatGPT 訂閱的額度，一段一個請求，長文會用掉不少。只有開著 CLIProxyAPI 的那台電腦連得到，手機上不能用；瀏覽器問要不要允許連本機裝置時按允許。</div>
+  <div class="note">key 都只存在這台瀏覽器（localStorage），直接送到 api.anthropic.com／aiplatform.googleapis.com／你電腦上的 CLIProxyAPI，不經過別的地方。</div>
   <label for="effort">思考深度（effort）</label>
   <select id="effort">
     <option value="low">low：最快，日常翻譯夠用</option>
     <option value="medium">medium</option>
     <option value="high">high：難句、文學性強的段落</option>
   </select>
-  <label class="chk"><input id="phrase" type="checkbox"> 反白半句或一個詞時，用 Haiku 5.5 找出譯文裡對應的那幾個字</label>
+  <div class="note">三家都吃這格：Claude 的 effort、Gemini 的 thinkingLevel、GPT 的 reasoning_effort。</div>
+  <label class="chk"><input id="phrase" type="checkbox"> 反白半句或一個詞時，用小模型找出譯文裡對應的那幾個字（Claude 用 Haiku 5.5、Gemini 用 3.8 Flash、GPT 用 6.1 Terra）</label>
   <div class="note">每反白一次多一個很小的請求。關掉的話只標到整句。</div>
   <label for="delay">停手多久開始翻（毫秒）</label>
   <input id="delay" type="number" min="200" max="5000" step="100">
@@ -149,7 +170,12 @@ const $ = s => document.querySelector(s);
 const src = $('#src'), out = $('#out'), statusEl = $('#status');
 const MOCK = new URLSearchParams(location.search).has('mock');   // ?mock：不打 API，用假翻譯測版面
 const API = 'https://api.anthropic.com/v1/messages';
-const ALIGN_MODEL = 'claude-haiku-5-5';
+const VERTEX = 'https://aiplatform.googleapis.com/v1/publishers/google/models/';   // Express：不帶 projects／locations，key 放網址
+const CLI_DEFAULT = 'http://127.0.0.1:8317';
+// 模型名開頭決定走哪一家
+const provOf = m => /^gemini/.test(m) ? 'gemini' : /^gpt/.test(m) ? 'gpt' : 'claude';
+// 片段對齊用同一家的小模型。GPT 選 6.1 Terra：261107 對齊實測 sol／terra／luna 三顆都逐字對得上，terra 最快（1.5～1.8 秒）
+const ALIGN = { claude: 'claude-haiku-5-5', gemini: 'gemini-3.8-flash', gpt: 'gpt-6.1-terra' };
 const MAX_PAR = 4;
 
 // ---- 偏好（localStorage 讀不到就用預設，不擋功能） ----
@@ -159,13 +185,15 @@ const ls = {
   set(k, v) { try { localStorage.setItem(LS + k, v); } catch (e) {} }
 };
 const prefs = {
-  key: ls.get('key', ''), effort: ls.get('effort', 'low'), delay: +ls.get('delay', '700'),
+  key: ls.get('key', ''), vkey: ls.get('vkey', ''), cliUrl: ls.get('cliUrl', ''), cliKey: ls.get('cliKey', ''),
+  effort: ls.get('effort', 'low'), delay: +ls.get('delay', '700'),
   extra: ls.get('extra', ''), theme: ls.get('theme', ''), phrase: ls.get('phrase', '1') === '1',
   from: ls.get('from', 'auto'), to: ls.get('to', '台灣繁體中文'), model: ls.get('model', 'claude-opus-5-5')
 };
 const applyTheme = () => { if (prefs.theme) document.documentElement.dataset.theme = prefs.theme; else delete document.documentElement.dataset.theme; };
 applyTheme();
 $('#from').value = prefs.from; $('#to').value = prefs.to; $('#model').value = prefs.model;
+if (!$('#model').value) { $('#model').selectedIndex = 0; prefs.model = $('#model').value; }   // 存的型號清單上沒有了
 src.value = ls.get('draft', '');
 
 // ---- 切段、切句：記住每段每句在原文裡的起訖，反白和游標靠它對 ----
@@ -227,6 +255,7 @@ function systemPrompt() {
 - 譯文裡每一句前面放同一個 [[數字]]，順序照原文。每個標記都要出現、各出現一次，一句都不能漏、不能合併；兩句非合譯不可時，第二個標記仍放在它對應的意思開頭。
 - 只輸出帶標記的譯文本身，不加說明、不加引號、不加「譯文：」這類前綴。
 - 換行位置照原文；保留 Markdown、HTML 標籤、{{變數}}、<標籤>、程式碼與網址，不翻也不刪。
+- AI 生圖提示詞（逗號分隔的 tag、(詞:1.2) 權重、1boy 這類標籤）不算程式碼，照樣要翻：每個 tag 翻成${to}，逗號、括號、冒號和權重數字原樣保留。
 - 意思優先、讀起來要像${to}母語者寫的，不逐字硬翻；語氣、人稱、敬語程度照原文。原文已經是${to}的部分照抄。`;
   if (to === '台灣繁體中文') s += `
 - 用台灣用語與台灣標點（「」『』、……、──、全形標點），絕對不出現簡體字。`;
@@ -245,23 +274,137 @@ function userPrompt(i) {
   return u + `<原文>\n${marked(paras[i])}\n</原文>`;
 }
 
-function headersFor(model) {
-  const h = { 'content-type': 'application/json', 'x-api-key': prefs.key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
-  // 被安全分類器擋下時由伺服器自動換模型重跑（Opus 5.5／Sonnet 5.5 支援，Haiku 沒有）
-  if (model !== 'claude-haiku-5-5') h['anthropic-beta'] = 'server-side-fallback-2026-07-01';
-  return h;
+// ---- 三家 API ----
+// 都走串流：文字片段交給 onText，收完回 'end'，輸出被截斷回 'max'；被擋、斷線一律 throw。
+// o＝{ signal, effort, maxTokens }
+function needKey(prov) {
+  if (prov === 'claude' && !prefs.key) return '先在「設定」填 Claude API key';
+  if (prov === 'gemini' && !prefs.vkey) return '先在「設定」填 Vertex API key';
+  return '';   // GPT：CLIProxyAPI 沒設 api-keys 就不用 key，連不連得到送出去才知道
 }
+const sleep = (ms, signal) => new Promise((ok, no) => {
+  const t = setTimeout(ok, ms);
+  signal?.addEventListener('abort', () => { clearTimeout(t); no(new DOMException('', 'AbortError')); }, { once: true });
+});
 async function apiError(res) {
   let msg = res.status + '';
-  try { const j = await res.json(); msg += ' ' + (j.error?.message || ''); } catch (e) {}
-  return new Error(msg);
+  try { const j = await res.json(); msg += ' ' + ((Array.isArray(j) ? j[0] : j)?.error?.message || ''); } catch (e) {}
+  const err = new Error(msg); err.status = res.status; return err;
+}
+// 429、5xx 等一下再送，最多重試 3 次（Vertex 連打常回 429）；其他錯誤直接丟出去
+async function post(url, headers, body, signal) {
+  for (let t = 0; ; t++) {
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    if (res.ok) return res;
+    if (t < 3 && [429, 500, 502, 503, 529].includes(res.status)) {
+      const ra = +res.headers.get('retry-after');
+      await sleep(ra > 0 ? Math.min(ra, 30) * 1000 : 2000 * 2 ** t, signal);
+      continue;
+    }
+    throw await apiError(res);
+  }
+}
+// SSE 拆事件。Gemini 用 \r\n 分行，先統一成 \n
+async function* sse(res) {
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  const parse = ev => {
+    const d = ev.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('');
+    if (!d || d === '[DONE]') return null;
+    try { return JSON.parse(d); } catch (e) { return null; }
+  };
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf = (buf + dec.decode(value, { stream: true })).replace(/\r\n/g, '\n');
+    let cut;
+    while ((cut = buf.indexOf('\n\n')) >= 0) { const j = parse(buf.slice(0, cut)); buf = buf.slice(cut + 2); if (j) yield j; }
+  }
+  const j = parse(buf); if (j) yield j;
 }
 
+async function streamClaude(model, sys, user, o, onText) {
+  const h = { 'content-type': 'application/json', 'x-api-key': prefs.key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
+  const body = { model, max_tokens: o.maxTokens || 64000, stream: true, output_config: { effort: o.effort },
+    system: sys, messages: [{ role: 'user', content: user }] };
+  // 被安全分類器擋下時由伺服器自動換模型重跑（Opus 5.5／Sonnet 5.5 支援，Haiku 沒有）
+  if (model !== 'claude-haiku-5-5') { h['anthropic-beta'] = 'server-side-fallback-2026-07-01'; body.fallbacks = 'default'; }
+  let stop = '';
+  for await (const j of sse(await post(API, h, body, o.signal))) {
+    if (j.type === 'content_block_delta' && j.delta?.type === 'text_delta') onText(j.delta.text);
+    else if (j.type === 'message_delta' && j.delta?.stop_reason) stop = j.delta.stop_reason;
+    else if (j.type === 'error') throw new Error(j.error?.message || '串流錯誤');
+  }
+  if (stop === 'refusal') throw new Error('模型拒絕翻這段');
+  if (!stop) throw new Error('連線中斷，沒收完');
+  return stop === 'max_tokens' ? 'max' : 'end';
+}
+
+// 安全過濾放到最寬，跟小手機的 Vertex 同一組（不然成人向段落會不定時被擋成空白）
+const GEM_SAFETY = ['HARASSMENT', 'HATE_SPEECH', 'SEXUALLY_EXPLICIT', 'DANGEROUS_CONTENT'].map(c => ({ category: 'HARM_CATEGORY_' + c, threshold: 'BLOCK_NONE' }));
+async function streamGemini(model, sys, user, o, onText) {
+  const url = VERTEX + encodeURIComponent(model) + ':streamGenerateContent?alt=sse&key=' + encodeURIComponent(prefs.vkey);
+  const h = { 'content-type': 'application/json' };
+  const body = { contents: [{ role: 'user', parts: [{ text: user }] }], systemInstruction: { parts: [{ text: sys }] },
+    generationConfig: { maxOutputTokens: o.maxTokens || 65536, thinkingConfig: { thinkingLevel: o.effort } },   // 上限 65536；思考也算在這筆裡
+    safetySettings: GEM_SAFETY };
+  let res;
+  try { res = await post(url, h, body, o.signal); }
+  catch (e) {
+    // 有的型號不收某一檔 thinkingLevel（例如只收 low／high）→ 拿掉思考設定、用模型預設再送一次
+    if (e.status !== 400 || !/thinking/i.test(e.message)) throw e;
+    delete body.generationConfig.thinkingConfig;
+    res = await post(url, h, body, o.signal);
+  }
+  let fr = '';
+  for await (const j of sse(res)) {
+    if (j.error) throw new Error(j.error.message || '串流錯誤');
+    if (j.promptFeedback?.blockReason) throw new Error('原文被 Gemini 擋下：' + j.promptFeedback.blockReason);
+    const c = j.candidates?.[0]; if (!c) continue;
+    const t = (c.content?.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');   // 思考摘要不進譯文
+    if (t) onText(t);
+    if (c.finishReason) fr = c.finishReason;
+  }
+  if (!fr) throw new Error('連線中斷，沒收完');
+  if (fr === 'MAX_TOKENS') return 'max';
+  if (fr !== 'STOP') throw new Error('被 Gemini 擋下：' + fr);
+  return 'end';
+}
+
+const cliBase = () => (prefs.cliUrl || CLI_DEFAULT).replace(/\/+$/, '').replace(/\/v1$/, '');
+async function streamGpt(model, sys, user, o, onText) {
+  const h = { 'content-type': 'application/json' };
+  if (prefs.cliKey) h.authorization = 'Bearer ' + prefs.cliKey;
+  // 不帶 max_tokens：交給 CLIProxyAPI／模型預設，截斷看 finish_reason=length
+  const body = { model, stream: true, reasoning_effort: o.effort, messages: [{ role: 'system', content: sys }, { role: 'user', content: user }] };
+  let res;
+  try { res = await post(cliBase() + '/v1/chat/completions', h, body, o.signal); }
+  catch (e) {
+    if (e instanceof TypeError) throw new Error(`連不到 CLIProxyAPI（${cliBase()}）——電腦上的 CLIProxyAPI 有開嗎？瀏覽器問要不要允許連本機裝置時要按允許`);
+    throw e;
+  }
+  let fr = '';
+  for await (const j of sse(res)) {
+    if (j.error) throw new Error(j.error.message || '串流錯誤');
+    const c = j.choices?.[0]; if (!c) continue;
+    if (c.delta?.content) onText(c.delta.content);
+    if (c.finish_reason) fr = c.finish_reason;
+  }
+  if (!fr) throw new Error('連線中斷，沒收完');
+  if (fr === 'length') return 'max';
+  if (fr === 'content_filter') throw new Error('被 GPT 的內容過濾擋下');
+  return 'end';
+}
+const STREAM = { claude: streamClaude, gemini: streamGemini, gpt: streamGpt };
+const ask = (model, sys, user, o, onText) => STREAM[provOf(model)](model, sys, user, o, onText);
+
 function finish(ck, raw, n, stop) {
-  const { lead, segs } = parseSegs(raw.replace(/^\s+|\s+$/g, ''));
+  const p = parseSegs(raw.replace(/^\s+|\s+$/g, ''));
+  // GPT 會照抄原文句子之間的空格（「雨已經停了。 他抬頭」），全形標點後面的空格拿掉
+  const lead = p.lead, segs = p.segs.map(s => ({ ...s, t: s.t.replace(/([。！？…」』）])[ \t]+$/, '$1') }));
   const got = new Set(segs.filter(s => s.t.trim()).map(s => s.k));
   const missing = []; for (let k = 1; k <= n; k++) if (!got.has(k)) missing.push(k);
-  cache.set(ck, { raw, lead, segs, missing, truncated: stop === 'max_tokens' });
+  cache.set(ck, { raw, lead, segs, missing, truncated: stop === 'max' });
 }
 
 async function translate(i, ck) {
@@ -275,33 +418,10 @@ async function translate(i, ck) {
         if (ctrl.signal.aborted) throw new DOMException('', 'AbortError');
         job.partial = text.slice(0, k + 5); render(); await new Promise(r => setTimeout(r, 15));
       }
-      finish(ck, text, n, 'end_turn');
+      finish(ck, text, n, 'end');
     } else {
-      const model = prefs.model;
-      const body = { model, max_tokens: 64000, stream: true, output_config: { effort: prefs.effort },
-        system: systemPrompt(), messages: [{ role: 'user', content: userPrompt(i) }] };
-      if (model !== 'claude-haiku-5-5') body.fallbacks = 'default';
-      const res = await fetch(API, { method: 'POST', headers: headersFor(model), body: JSON.stringify(body), signal: ctrl.signal });
-      if (!res.ok) throw await apiError(res);
-      const reader = res.body.getReader(), dec = new TextDecoder();
-      let buf = '', stop = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let cut;
-        while ((cut = buf.indexOf('\n\n')) >= 0) {
-          const ev = buf.slice(0, cut); buf = buf.slice(cut + 2);
-          const data = ev.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('');
-          if (!data) continue;
-          let j; try { j = JSON.parse(data); } catch (e) { continue; }
-          if (j.type === 'content_block_delta' && j.delta?.type === 'text_delta') { job.partial += j.delta.text; render(); }
-          else if (j.type === 'message_delta' && j.delta?.stop_reason) stop = j.delta.stop_reason;
-          else if (j.type === 'error') throw new Error(j.error?.message || '串流錯誤');
-        }
-      }
-      if (stop === 'refusal') throw new Error('模型拒絕翻這段');
-      if (!stop) throw new Error('連線中斷，沒收完');
+      const stop = await ask(prefs.model, systemPrompt(), userPrompt(i), { signal: ctrl.signal, effort: prefs.effort },
+        t => { job.partial += t; render(); });
       finish(ck, job.partial, n, stop);
     }
   } catch (e) {
@@ -315,7 +435,7 @@ async function translate(i, ck) {
 function pump() {
   const want = new Set(paras.map(p => keyOf(p.text)));
   for (const [ck, job] of inflight) if (!want.has(ck)) { job.ctrl.abort(); inflight.delete(ck); }   // 那段已經改掉了，舊請求作廢
-  if (MOCK || prefs.key) {
+  if (MOCK || !needKey(provOf(prefs.model))) {
     for (let i = 0; i < paras.length && inflight.size < MAX_PAR; i++) {
       const ck = keyOf(paras[i].text);
       if (!cache.has(ck) && !inflight.has(ck) && !failed.has(ck)) translate(i, ck);
@@ -381,7 +501,8 @@ function render() {
   $('#outCount').textContent = paras.length ? countOf(shown.join('\n\n')) : '';
   updTok('out', paras.length ? shown.join('\n\n') : '');
   const scope = `全文 ${paras.length} 段 ${sentTot} 句`;
-  if (!MOCK && !prefs.key && paras.length) setStatus('先在「設定」填 API key', 'err');
+  const nk = MOCK ? '' : needKey(provOf(prefs.model));
+  if (nk && paras.length) setStatus(nk, 'err');
   else if (busy) setStatus(`${scope}・翻譯中（剩 ${busy} 段）`);
   else if (errs) setStatus(`${scope}・${errs} 段失敗`, 'err');
   else if (missTot || trunc) setStatus(`${scope}・${missTot ? missTot + ' 句可能漏翻' : ''}${missTot && trunc ? '、' : ''}${trunc ? trunc + ' 段被截斷' : ''}`, 'warn');
@@ -391,16 +512,21 @@ function render() {
 const countOf = t => t.replace(/\s/g, '').length + ' 字';
 function setStatus(t, kind) { statusEl.textContent = t; statusEl.className = kind || ''; }
 
-// ---- tokens：打官方 count_tokens（不收費），照上方選的模型算，不用字數去估 ----
-// count_tokens 回的是「一則 user 訊息」的數，含固定包裝開銷；開銷用單一字母 "a"（1 個 token）量一次再扣掉。
+// ---- tokens：打官方的算 token 端點（不收費），照上方選的模型算，不用字數去估 ----
+// Claude 打 count_tokens、Gemini 打 Vertex 的 countTokens；GPT（CLIProxyAPI）沒有這種端點，不顯示。
+// 回的是「一則 user 訊息」的數，可能含固定包裝開銷；開銷用單一字母 "a"（1 個 token）量一次再扣掉。
 const COUNT_API = 'https://api.anthropic.com/v1/messages/count_tokens';
 const tokCache = new Map();   // model + 文字 → 純文字 tokens
 const tokBase = new Map();    // model → 包裝開銷（Promise）
 async function rawCount(content, model) {
   if (MOCK) { await new Promise(r => setTimeout(r, 100)); return [...content].length + 7; }   // ?mock：假數字，只測版面
-  const res = await fetch(COUNT_API, { method: 'POST', body: JSON.stringify({ model, messages: [{ role: 'user', content }] }),
-    headers: { 'content-type': 'application/json', 'x-api-key': prefs.key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' } });
-  if (!res.ok) throw await apiError(res);
+  if (provOf(model) === 'gemini') {
+    const res = await post(VERTEX + encodeURIComponent(model) + ':countTokens?key=' + encodeURIComponent(prefs.vkey),
+      { 'content-type': 'application/json' }, { contents: [{ role: 'user', parts: [{ text: content }] }] });
+    return (await res.json()).totalTokens;
+  }
+  const res = await post(COUNT_API, { 'content-type': 'application/json', 'x-api-key': prefs.key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+    { model, messages: [{ role: 'user', content }] });
   return (await res.json()).input_tokens;
 }
 async function countTokens(text, model) {
@@ -419,7 +545,9 @@ function updTok(which, text) {
   j.want = want; clearTimeout(j.timer); el.title = '';
   if (!text.trim()) { el.textContent = ''; return; }
   if (tokCache.has(want)) { el.textContent = fmtTok(tokCache.get(want)); return; }
-  if (!MOCK && !prefs.key) { el.textContent = ''; return; }
+  const prov = provOf(model);
+  if (prov === 'gpt') { el.textContent = ''; el.title = 'CLIProxyAPI 沒有算 tokens 的端點'; return; }
+  if (!MOCK && needKey(prov)) { el.textContent = ''; return; }
   el.textContent = '・… tokens';
   j.timer = setTimeout(async () => {
     try { const n = await countTokens(text, model); if (j.want === want) el.textContent = fmtTok(n); }
@@ -434,7 +562,7 @@ out.addEventListener('click', e => {
   failed.delete(ck); cache.delete(ck); pump();
 });
 
-// ---- 片段對齊：反白只蓋到一句裡的一部分 → 問 Haiku 譯文裡對應哪幾個字 ----
+// ---- 片段對齊：反白只蓋到一句裡的一部分 → 問同一家的小模型（ALIGN）譯文裡對應哪幾個字 ----
 const phraseKey = (pi, k, t) => t.trim() + '\u0001' + (paras[pi]?.sents[k - 1]?.text || '') + '\u0001' + (phrase?.text || '');
 function segText(pi, k) {
   const c = cache.get(keyOf(paras[pi].text)); if (!c) return '';
@@ -452,15 +580,12 @@ async function alignPhrase() {
   try {
     if (MOCK) { await new Promise(r => setTimeout(r, 150)); ans = [...text].reverse().join(''); }
     else {
-      if (!prefs.key) return;
-      const res = await fetch(API, { method: 'POST', headers: headersFor(ALIGN_MODEL), signal: ctrl.signal, body: JSON.stringify({
-        model: ALIGN_MODEL, max_tokens: 4000, output_config: { effort: 'low' },
-        system: '你做雙語逐字對齊。只輸出答案本身，不加引號、不加說明。',
-        messages: [{ role: 'user', content: `原句：${srcSent}\n譯句：${tr}\n原句裡被選取的片段：${text}\n\n輸出譯句中與這個片段意思對應的連續片段，必須逐字取自譯句（可以短到一個詞），不要改寫。譯句裡沒有對應的就輸出 NONE。` }]
-      }) });
-      if (!res.ok) throw await apiError(res);
-      const j = await res.json();
-      ans = (j.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
+      const prov = provOf(prefs.model);
+      if (needKey(prov)) return;
+      await ask(ALIGN[prov], '你做雙語逐字對齊。只輸出答案本身，不加引號、不加說明。',
+        `原句：${srcSent}\n譯句：${tr}\n原句裡被選取的片段：${text}\n\n輸出譯句中與這個片段意思對應的連續片段，必須逐字取自譯句（可以短到一個詞），不要改寫。譯句裡沒有對應的就輸出 NONE。`,
+        { signal: ctrl.signal, effort: 'low', maxTokens: 4000 }, t => { ans += t; });
+      ans = ans.trim();
     }
   } catch (e) { if (e.name !== 'AbortError') setStatus('片段對齊失敗：' + (e.message || e), 'err'); return; }
   if (ctrl !== alignCtrl) return;
@@ -533,14 +658,16 @@ $('#retry').addEventListener('click', () => { paras.forEach(p => cache.delete(ke
 // ---- 設定 ----
 const dlg = $('#set');
 $('#openSet').addEventListener('click', () => {
-  $('#key').value = prefs.key; $('#effort').value = prefs.effort; $('#delay').value = prefs.delay;
+  $('#key').value = prefs.key; $('#vkey').value = prefs.vkey; $('#cliUrl').value = prefs.cliUrl; $('#cliKey').value = prefs.cliKey;
+  $('#effort').value = prefs.effort; $('#delay').value = prefs.delay;
   $('#extra').value = prefs.extra; $('#theme').value = prefs.theme; $('#phrase').checked = prefs.phrase; dlg.showModal();
 });
 $('#closeSet').addEventListener('click', () => {
-  prefs.key = $('#key').value.trim(); prefs.effort = $('#effort').value;
+  prefs.key = $('#key').value.trim(); prefs.vkey = $('#vkey').value.trim();
+  prefs.cliUrl = $('#cliUrl').value.trim(); prefs.cliKey = $('#cliKey').value.trim(); prefs.effort = $('#effort').value;
   prefs.delay = Math.min(5000, Math.max(200, +$('#delay').value || 700));
   prefs.extra = $('#extra').value; prefs.theme = $('#theme').value; prefs.phrase = $('#phrase').checked;
-  for (const k of ['key', 'effort', 'delay', 'extra', 'theme']) ls.set(k, prefs[k]);
+  for (const k of ['key', 'vkey', 'cliUrl', 'cliKey', 'effort', 'delay', 'extra', 'theme']) ls.set(k, prefs[k]);
   ls.set('phrase', prefs.phrase ? '1' : '0');
   applyTheme(); dlg.close(); failed.clear(); pump(); recountTok();
 });
